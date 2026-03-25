@@ -26,6 +26,8 @@
 #include <linux/kthread.h>
 #include <linux/delay.h>
 #include <linux/slab.h>
+#include <linux/workqueue.h>
+#include <linux/jiffies.h>
 
 #include "esp.h"
 #include "esp_rb.h"
@@ -35,6 +37,11 @@
 #define ESP_SERIAL_MINOR_MAX  2
 #define ESP_RX_RB_SIZE        4096
 #define ESP_SERIAL_MAX_TX     4096
+#define ESP_POLL_NO_WORK_SCHEDULE_THRESHOLD 3
+
+static const unsigned int esp_poll_interval_list_ms[] = {
+	1, 5, 10, 25, 50, 100
+};
 
 //#define ESP_SERIAL_TEST
 
@@ -44,9 +51,50 @@ static struct esp_serial_devs {
 	esp_rb_t rb;
 	void *priv;
 	struct mutex lock;
+	struct delayed_work poll_work;
+	u8 poll_interval_idx;
+	u8 poll_schedule_streak;
+	bool poll_worker_ran_once;
+	bool poll_worker_did_significant_work;
+	size_t last_data_len;
 } devs[ESP_SERIAL_MINOR_MAX];
 
 static uint8_t serial_init_done;
+
+static size_t esp_serial_rb_data_len(esp_rb_t *rb)
+{
+	if (!rb || !rb->buf || !rb->end || !rb->rp || !rb->wp)
+		return 0;
+
+	if (rb->wp >= rb->rp)
+		return rb->wp - rb->rp;
+
+	return (rb->end - rb->rp) + (rb->wp - rb->buf);
+}
+
+static void esp_serial_poll_worker(struct work_struct *work)
+{
+	struct delayed_work *dwork = to_delayed_work(work);
+	struct esp_serial_devs *dev = container_of(dwork, struct esp_serial_devs, poll_work);
+	size_t curr_data_len = 0;
+	bool significant_work = false;
+
+	mutex_lock(&dev->lock);
+
+	curr_data_len = esp_serial_rb_data_len(&dev->rb);
+	if (curr_data_len != dev->last_data_len) {
+		dev->last_data_len = curr_data_len;
+		significant_work = true;
+	}
+
+	dev->poll_worker_did_significant_work = significant_work;
+	dev->poll_worker_ran_once = true;
+
+	mutex_unlock(&dev->lock);
+
+	if (significant_work)
+		wake_up_interruptible(&dev->rb.wq);
+}
 
 static ssize_t esp_serial_read(struct file *file, char __user *user_buffer, size_t size, loff_t *offset)
 {
@@ -158,21 +206,42 @@ static int esp_serial_open(struct inode *inode, struct file *file)
 
 static unsigned int esp_serial_poll(struct file *file, poll_table *wait)
 {
-    struct esp_serial_devs *dev = (struct esp_serial_devs *)file->private_data;
-    unsigned int mask = 0;
+	struct esp_serial_devs *dev = (struct esp_serial_devs *)file->private_data;
+	unsigned int mask = 0;
 
-    mutex_lock(&dev->lock);
-    poll_wait(file, &dev->rb.wq,  wait);
+	mutex_lock(&dev->lock);
+	poll_wait(file, &dev->rb.wq, wait);
 
-    if (dev->rb.rp != dev->rb.wp) {
-        mask |= (POLLIN | POLLRDNORM) ;   /* readable */
-    }
-    if (get_free_space(&dev->rb)) {
-        mask |= (POLLOUT | POLLWRNORM) ;  /* writable */
-    }
+	if (dev->rb.rp != dev->rb.wp)
+		mask |= (POLLIN | POLLRDNORM);
 
-    mutex_unlock(&dev->lock);
-    return mask;
+	if (get_free_space(&dev->rb))
+		mask |= (POLLOUT | POLLWRNORM);
+
+	if (!delayed_work_pending(&dev->poll_work)) {
+		unsigned long poll_delay_jiffies = 0;
+
+		if (dev->poll_worker_ran_once) {
+			if (dev->poll_worker_did_significant_work) {
+				dev->poll_schedule_streak = 0;
+				dev->poll_interval_idx = 0;
+			} else {
+				dev->poll_schedule_streak++;
+				if ((dev->poll_schedule_streak > ESP_POLL_NO_WORK_SCHEDULE_THRESHOLD) &&
+				    ((dev->poll_interval_idx + 1) < ARRAY_SIZE(esp_poll_interval_list_ms))) {
+					dev->poll_interval_idx++;
+					dev->poll_schedule_streak = 0;
+				}
+			}
+		}
+
+		poll_delay_jiffies = msecs_to_jiffies(
+			esp_poll_interval_list_ms[dev->poll_interval_idx]);
+		queue_delayed_work(system_wq, &dev->poll_work, poll_delay_jiffies);
+	}
+
+	mutex_unlock(&dev->lock);
+	return mask;
 }
 
 const struct file_operations esp_serial_fops = {
@@ -246,6 +315,12 @@ int esp_serial_init(void *priv)
 		esp_rb_init(&devs[i].rb, ESP_RX_RB_SIZE);
 		devs[i].priv = priv;
 		mutex_init(&devs[i].lock);
+		INIT_DELAYED_WORK(&devs[i].poll_work, esp_serial_poll_worker);
+		devs[i].poll_interval_idx = 0;
+		devs[i].poll_schedule_streak = 0;
+		devs[i].poll_worker_ran_once = false;
+		devs[i].poll_worker_did_significant_work = false;
+		devs[i].last_data_len = 0;
 	}
 
 #ifdef ESP_SERIAL_TEST
@@ -260,6 +335,7 @@ void esp_serial_cleanup(void)
 	int i = 0;
 
 	for (i = 0; i < ESP_SERIAL_MINOR_MAX; i++) {
+		cancel_delayed_work_sync(&devs[i].poll_work);
 		cdev_del(&devs[i].cdev);
 		esp_rb_cleanup(&devs[i].rb);
 		mutex_destroy(&devs[i].lock);
